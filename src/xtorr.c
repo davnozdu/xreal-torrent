@@ -23,9 +23,14 @@
 #include <fcntl.h>
 #include <time.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include <utime.h>
 #include <pthread.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <sys/poll.h>
 #include <netinet/in.h>
@@ -626,7 +631,9 @@ static int g_stop = 0;
 static int g_max_mb = 0;
 static int g_download = 0;
 static int g_probe = 1;         /* проверять кодек первых 4 МБ */
-static int g_strict = 0;        /* отказ, если кодек не H.264 */          /* качать целиком, без HTTP-сервера */
+static int g_strict = 0;
+static int g_portal = 0;
+static int g_is_worker = 0;        /* отказ, если кодек не H.264 */          /* качать целиком, без HTTP-сервера */
 static char g_out[512];             /* куда положить готовый файл */
 static unsigned int g_bind_addr = 0;    /* 0.0.0.0: на очках у lo вообще нет адреса */
 
@@ -1264,6 +1271,7 @@ static int metadata_fetch(void) {
 /* ------------------------------------------------------------ индексатор */
 
 static void pct_encode(const unsigned char *in, int n, char *out);
+static const char *indexer_base(void);
 
 typedef struct {
     char title[300];
@@ -1439,12 +1447,136 @@ static int json_parse_results(const char *js, jres_t *out, int max, int *total) 
 }
 
 /* ищем и фильтруем по железу очков: <=1080p, H.264 */
-static int indexer_search(const char *query, jres_t *res, int max, int *total,
-                          int max_quality, int sdr_only, int allow_unknown, int verbose) {
+
+/* ------------------------------------------------------------- кэш каталога
+ *
+ * Индексатор отдаёт 700–950 КБ JSON на каждый запрос и не умеет ни ETag, ни
+ * пагинацию, поэтому держим готовый (уже отфильтрованный) список на диске:
+ * открытие страницы — чтение 10–20 КБ вместо мегабайта и разбора 900 записей.
+ * «Умность»: у каждой записи есть отпечаток содержимого; при обновлении
+ * сравниваем отпечаток и, если ничего не поменялось, файл не перезаписываем.
+ */
+
+typedef struct {
+    char title[280];
+    char magnet[900];
+    char tracker[24];
+    char codec[8];
+    long long size;
+    int quality;
+} cache_row_t;
+
+static unsigned long long fp_rows(const cache_row_t *rows, int n) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (int i = 0; i < n; i++) {
+        const char *s = rows[i].magnet;
+        while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
+        s = rows[i].title;
+        while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
+    }
+    return h;
+}
+
+static unsigned long long fp_jres(const jres_t *r, int n) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (int i = 0; i < n; i++) {
+        const char *s = r[i].magnet;
+        while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
+        s = r[i].title;
+        while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
+    }
+    return h;
+}
+
+static void cache_dir(char *out, size_t cap) {
+    if (!access("/usrdata/xtorr", W_OK)) { snprintf(out, cap, "/usrdata/xtorr/cache"); return; }
+    mkdir("/usrdata/xtorr", 0755);
+    if (!access("/usrdata/xtorr", W_OK)) { snprintf(out, cap, "/usrdata/xtorr/cache"); return; }
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    snprintf(out, cap, "%s/.xtorr/cache", home);
+}
+
+static void cache_path(const char *query, char *out, size_t cap) {
+    char dir[200];
+    cache_dir(dir, sizeof dir);
+    mkdir(dir, 0755);
+    unsigned long long h = 1469598103934665603ULL;
+    for (const char *s = query; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
+    snprintf(out, cap, "%s/%016llx.tsv", dir, h);
+}
+
+/* вернуть число записей из кэша; age_s > 0 — возраст файла */
+static int cache_load(const char *query, jres_t *res, int max, long long *age_s) {
+    char path[320];
+    cache_path(query, path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0) *age_s = (long long)time(NULL) - (long long)st.st_mtime;
+    char line[1600];
+    if (!fgets(line, sizeof line, f) || strncmp(line, "#xtorr1", 7)) { fclose(f); return -1; }
+    int n = 0;
+    while (n < max && fgets(line, sizeof line, f)) {
+        jres_t *r = &res[n];
+        memset(r, 0, sizeof *r);
+        char *p = line;
+        char *tab = strchr(p, '\t');
+        if (!tab) break;
+        *tab++ = 0;
+        r->quality = atoi(p);
+        p = tab;
+        tab = strchr(p, '\t');
+        if (!tab) break;
+        *tab++ = 0;
+        r->size = atoll(p);
+        p = tab;
+        tab = strchr(p, '\t');
+        if (!tab) break;
+        *tab++ = 0;
+        snprintf(r->tracker, sizeof r->tracker, "%s", p);
+        p = tab;
+        tab = strchr(p, '\t');
+        if (!tab) break;
+        *tab++ = 0;
+        snprintf(r->codec, sizeof r->codec, "%s", p);
+        p = tab;
+        tab = strchr(p, '\t');
+        if (!tab) break;
+        *tab++ = 0;
+        snprintf(r->title, sizeof r->title, "%s", p);
+        p = tab;
+        p[strcspn(p, "\r\n")] = 0;
+        snprintf(r->magnet, sizeof r->magnet, "%s", p);
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+static void cache_store(const char *query, const jres_t *r, int n) {
+    char path[320], tmp[340];
+    cache_path(query, path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "#xtorr1\t%016llx\t%d\n", fp_jres(r, n), n);
+    for (int i = 0; i < n; i++)
+        fprintf(f, "%d\t%lld\t%s\t%s\t%s\t%s\n", r[i].quality, r[i].size, r[i].tracker,
+                r[i].codec, r[i].title, r[i].magnet);
+    fclose(f);
+    rename(tmp, path);
+}
+
+/* возраст кэша, после которого начинаем обновлять в фоне */
+#define CACHE_TTL 86400
+#define CACHE_SOFT 3600
+
+static int indexer_fetch(const char *query, jres_t *res, int max, int *total,
+                         int max_quality, int sdr_only, int allow_unknown, int verbose) {
     char enc[1200], url[1600];
     pct_encode((const unsigned char *)query, (int)strlen(query), enc);
-    const char *base = getenv("XTORR_INDEXER");
-    if (!base) base = "https://jacred.su";
+    const char *base = indexer_base();
     snprintf(url, sizeof url, "%s/api/v1.0/torrents?search=%s", base, enc);
 
     static char body[4 << 20];
@@ -1453,7 +1585,9 @@ static int indexer_search(const char *query, jres_t *res, int max, int *total,
         logf_("индексатор: запрос не удался (%s)", url);
         return -1;
     }
-    jres_t all[256];
+    static jres_t all[256];
+    static pthread_mutex_t sm = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&sm);
     int got = json_parse_results(body, all, 256, total);
     int out = 0;
     for (int i = 0; i < got && out < max; i++) {
@@ -1462,6 +1596,7 @@ static int indexer_search(const char *query, jres_t *res, int max, int *total,
         if (!codec_ok(codec_of(all[i].title), allow_unknown)) continue;
         res[out++] = all[i];
     }
+    pthread_mutex_unlock(&sm);
     return out;
 }
 
@@ -1733,6 +1868,8 @@ static int probe_codec(long long n, int timeout_ms) {
 }
 
 static volatile int g_probe_done = 0;
+static long long g_idle_exit = 600000;   /* 10 мин без запросов — выходим */
+static volatile int g_probe_refused = 0;
 static volatile int g_http_started = 0;
 static int g_port = 8090;
 
@@ -1745,10 +1882,10 @@ static void *probe_thread(void *arg) {
     if (c == 1) logf_("кодек: H.264 (avc) — очки это декодируют аппаратно");
     else if (c == 2) {
         logf_("кодек: HEVC/H.265 — аппаратный декодер очков его не тянет");
-        if (g_strict) { logf_("--strict: отказываюсь"); g_stop = 1; return NULL; }
+        if (g_strict) { logf_("--strict: отказываюсь"); g_probe_refused = 1; g_probe_done = 1; return NULL; }
     } else {
         logf_("кодек: не определился (moov в конце файла? разрешаю, если не --strict)");
-        if (g_strict) { logf_("--strict: отказываюсь"); g_stop = 1; return NULL; }
+        if (g_strict) { logf_("--strict: отказываюсь"); g_probe_refused = 1; g_probe_done = 1; return NULL; }
     }
     g_probe_done = 1;
     return NULL;
@@ -1782,8 +1919,11 @@ static int store_wait_ready(long long off, int timeout_ms) {
     }
 }
 
+static volatile long long g_last_req;
+
 static void *http_conn(void *arg) {
     int fd = (int)(intptr_t)arg;
+    g_last_req = now_ms();
     char req[4096];
     int n = 0;
     while (n < (int)sizeof req - 1) {
@@ -1792,6 +1932,18 @@ static void *http_conn(void *arg) {
         n++;
     }
     req[n] = 0;
+    /* плеер подключается сразу, а проба кодека может идти ещё несколько секунд */
+    for (int w = 0; w < 300 && !g_probe_done && !g_stop; w++) usleep(200000);
+    if (g_probe_refused) {
+        const char *msg = "кодек не H.264 — очки это не декодируют\r\n";
+        char h2[256];
+        snprintf(h2, sizeof h2,
+                 "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(msg), msg);
+        send_all(fd, h2, strlen(h2));
+        close(fd);
+        return NULL;
+    }
     int head = !strncmp(req, "HEAD ", 5);
     long long from = 0, to = S.flen - 1;
     const char *rg = strcasestr(req, "\r\nRange: bytes=");
@@ -1857,11 +2009,19 @@ static void *http_server(void *arg) {
     }
     listen(ls, 8);
     logf_("http: порт %d, поток http://169.254.1.1:%d/stream (и 127.0.0.1, если он есть)", port, port);
+    if (!g_last_req) g_last_req = now_ms();
     while (!g_stop) {
         struct pollfd pf = { ls, POLLIN, 0 };
-        if (poll(&pf, 1, 500) <= 0) continue;
+        int pr = poll(&pf, 1, 500);
+        if (g_idle_exit && now_ms() - g_last_req > g_idle_exit) {
+            logf_("http: простоя %lld с, закрываюсь", (now_ms() - g_last_req) / 1000);
+            g_stop = 1;
+            break;
+        }
+        if (pr <= 0) continue;
         int c = accept(ls, NULL, NULL);
         if (c < 0) continue;
+        g_last_req = now_ms();
         pthread_t th;
         if (pthread_create(&th, NULL, http_conn, (void *)(intptr_t)c) == 0)
             pthread_detach(th);
@@ -1883,6 +2043,668 @@ static void usage(void) {
             "      [--peer IP:PORT] [--bind-any] [--download [--out FILE]] [--verbose]\n");
 }
 
+
+
+/* ---------------------------------------------------------- история просмотра
+ *
+ * Храним во внутренней памяти (/usrdata/xtorr/history.tsv), не больше 50
+ * записей, ключ — info hash раздачи. Нужна для «продолжить с места» и
+ * для подборки «Смотрели».
+ */
+
+#define HIST_MAX 50
+#define HIST_PATH_DEF "/usrdata/xtorr/history.tsv"
+
+typedef struct {
+    char ih[48];          /* info hash, ключ записи */
+    char title[280];
+    char magnet[900];
+    char codec[8];
+    long long size;
+    int quality;
+    long long pos_ms, dur_ms;
+    long long ts;         /* когда смотрели */
+} hist_t;
+
+static hist_t g_hist[HIST_MAX];
+static int g_nhist;
+static pthread_mutex_t g_hist_m = PTHREAD_MUTEX_INITIALIZER;
+static char g_hist_path[256] = HIST_PATH_DEF;
+static void hist_dir(void);
+static char g_indexer[256];
+
+static void magnet_ih(const char *magnet, char *out, size_t cap) {
+    out[0] = 0;
+    const char *p = strstr(magnet, "urn:btih:");
+    if (!p) return;
+    p += 9;
+    size_t n = strcspn(p, "&");
+    if (n >= cap) n = cap - 1;
+    memcpy(out, p, n);
+    out[n] = 0;
+}
+
+/* каталог под историю: /usrdata/xtorr на очках, иначе ~/.xtorr */
+static void hist_dir(void) {
+    if (!access("/usrdata/xtorr", W_OK)) { snprintf(g_hist_path, sizeof g_hist_path, "%s", HIST_PATH_DEF); return; }
+    mkdir("/usrdata/xtorr", 0755);
+    if (!access("/usrdata/xtorr", W_OK)) { snprintf(g_hist_path, sizeof g_hist_path, "%s", HIST_PATH_DEF); return; }
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    snprintf(g_hist_path, sizeof g_hist_path, "%s/.xtorr", home);
+    mkdir(g_hist_path, 0755);
+    strncat(g_hist_path, "/history.tsv", sizeof g_hist_path - strlen(g_hist_path) - 1);
+}
+
+static void hist_save(void) {
+    FILE *f = fopen(g_hist_path, "w");
+    if (!f) { logf_("история: не пишется %s: %s", g_hist_path, strerror(errno)); return; }
+    for (int i = 0; i < g_nhist; i++) {
+        hist_t *h = &g_hist[i];
+        fprintf(f, "%lld\t%lld\t%lld\t%d\t%lld\t%s\t%s\t%s\n", h->ts, h->pos_ms, h->dur_ms,
+                h->quality, h->size, h->ih, h->title, h->magnet);
+    }
+    fclose(f);
+}
+
+static void hist_load(void) {
+    FILE *f = fopen(g_hist_path, "r");
+    if (!f) return;
+    char line[2048];
+    g_nhist = 0;
+    while (g_nhist < HIST_MAX && fgets(line, sizeof line, f)) {
+        hist_t *h = &g_hist[g_nhist];
+        memset(h, 0, sizeof *h);
+        int q = 0;
+        long long sz = 0;
+        char *ts = line, *pos = strchr(ts, '\t');
+        if (!pos) continue;
+        *pos++ = 0;
+        char *dur = strchr(pos, '\t');
+        if (!dur) continue;
+        *dur++ = 0;
+        char *qual = strchr(dur, '\t');
+        if (!qual) continue;
+        *qual++ = 0;
+        char *siz = strchr(qual, '\t');
+        if (!siz) continue;
+        *siz++ = 0;
+        char *ih = strchr(siz, '\t');
+        if (!ih) continue;
+        *ih++ = 0;
+        char *ti = strchr(ih, '\t');
+        if (!ti) continue;
+        *ti++ = 0;
+        char *mg = strchr(ti, '\t');
+        if (!mg) continue;
+        *mg++ = 0;
+        mg[strcspn(mg, "\r\n")] = 0;
+        h->ts = atoll(ts);
+        h->pos_ms = atoll(pos);
+        h->dur_ms = atoll(dur);
+        q = atoi(qual);
+        sz = atoll(siz);
+        h->quality = q;
+        h->size = sz;
+        snprintf(h->ih, sizeof h->ih, "%s", ih);
+        snprintf(h->title, sizeof h->title, "%s", ti);
+        snprintf(h->magnet, sizeof h->magnet, "%s", mg);
+        g_nhist++;
+    }
+    fclose(f);
+    logf_("история: %d записей", g_nhist);
+}
+
+/* обновить/добавить запись; возвращает индекс */
+static int hist_touch(const char *ih, const char *title, const char *magnet,
+                      int quality, long long size, long long pos_ms, long long dur_ms) {
+    int idx = -1;
+    pthread_mutex_lock(&g_hist_m);
+    for (int i = 0; i < g_nhist; i++)
+        if (!strcmp(g_hist[i].ih, ih)) { idx = i; break; }
+    if (idx < 0) {
+        if (g_nhist < HIST_MAX) idx = g_nhist++;
+        else {
+            /* выкидываем самую старую */
+            int oldest = 0;
+            for (int i = 1; i < g_nhist; i++)
+                if (g_hist[i].ts < g_hist[oldest].ts) oldest = i;
+            idx = oldest;
+        }
+    }
+    hist_t *h = &g_hist[idx];
+    snprintf(h->ih, sizeof h->ih, "%s", ih);
+    snprintf(h->title, sizeof h->title, "%s", title);
+    snprintf(h->magnet, sizeof h->magnet, "%s", magnet);
+    h->quality = quality;
+    h->size = size;
+    if (pos_ms >= 0) h->pos_ms = pos_ms;
+    if (dur_ms > 0) h->dur_ms = dur_ms;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    h->ts = (long long)ts.tv_sec;
+    /* свежие сверху */
+    if (idx > 0) {
+        hist_t tmp = g_hist[idx];
+        for (int i = idx; i > 0; i--) g_hist[i] = g_hist[i - 1];
+        g_hist[0] = tmp;
+        idx = 0;
+    }
+    hist_save();
+    pthread_mutex_unlock(&g_hist_m);
+    return idx;
+}
+
+static int hist_index_of_ih(const char *ih) {
+    for (int i = 0; i < g_nhist; i++)
+        if (!strcmp(g_hist[i].ih, ih)) return i;
+    return -1;
+}
+
+/* индекс выбранного сервера индексатора: /usrdata/xtorr/indexer.txt */
+static const char *indexer_base(void) {
+    if (g_indexer[0]) return g_indexer;
+    const char *env = getenv("XTORR_INDEXER");
+    if (env && *env) { snprintf(g_indexer, sizeof g_indexer, "%s", env); return g_indexer; }
+    const char *path = "/usrdata/xtorr/indexer.txt";
+    FILE *f = fopen(path, "r");
+    if (f) {
+        char line[256] = "";
+        if (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            if (line[0]) snprintf(g_indexer, sizeof g_indexer, "%s", line);
+        }
+        fclose(f);
+    }
+    if (!g_indexer[0]) snprintf(g_indexer, sizeof g_indexer, "%s", "https://jacred.su");
+    return g_indexer;
+}
+
+
+/* ---- обновление кэша в фоне: сеть не тормозит открытие страницы ---- */
+static pthread_mutex_t g_ref_m = PTHREAD_MUTEX_INITIALIZER;
+static char g_ref_q[8][128];
+static long long g_ref_t[8];
+
+static int ref_recently(const char *q) {
+    int found = 0;
+    pthread_mutex_lock(&g_ref_m);
+    for (int i = 0; i < 8; i++)
+        if (!strcmp(g_ref_q[i], q) && time(NULL) - g_ref_t[i] < CACHE_SOFT) found = 1;
+    pthread_mutex_unlock(&g_ref_m);
+    return found;
+}
+
+static void ref_mark(const char *q) {
+    int slot = 0;
+    pthread_mutex_lock(&g_ref_m);
+    for (int i = 0; i < 8; i++) if (g_ref_t[i] < g_ref_t[slot]) slot = i;
+    snprintf(g_ref_q[slot], sizeof g_ref_q[slot], "%s", q);
+    g_ref_t[slot] = time(NULL);
+    pthread_mutex_unlock(&g_ref_m);
+}
+
+static void *cache_refresh(void *arg) {
+    char *q = arg;
+    static jres_t fresh[256];
+    static jres_t old[256];
+    int total = 0;
+    int n = indexer_fetch(q, fresh, 256, &total, 1080, 1, 1, 0);
+    if (n >= 0) {
+        long long age = 0;
+        int on = cache_load(q, old, 256, &age);
+        if (on == n && fp_jres(old, on) == fp_jres(fresh, n)) {
+            char path[320];
+            cache_path(q, path, sizeof path);
+            utime(path, NULL);           /* ничего не изменилось — только свежесть */
+        } else {
+            cache_store(q, fresh, n);
+            logf_("кэш: \"%s\" обновился (%d записей)", q, n);
+        }
+    }
+    free(q);
+    return NULL;
+}
+
+static int indexer_search(const char *query, jres_t *res, int max, int *total,
+                          int max_quality, int sdr_only, int allow_unknown, int verbose) {
+    static jres_t cached[256];
+    static pthread_mutex_t cm = PTHREAD_MUTEX_INITIALIZER;
+    long long age = 0;
+    pthread_mutex_lock(&cm);
+    int cn = cache_load(query, cached, 256, &age);
+    pthread_mutex_unlock(&cm);
+
+    if (cn >= 0 && age < CACHE_TTL) {
+        int out = 0;
+        for (int i = 0; i < cn && out < max; i++) {
+            if (cached[i].quality > max_quality) continue;
+            if (sdr_only && cached[i].hdr) continue;
+            if (!codec_ok(codec_of(cached[i].title), allow_unknown)) continue;
+            res[out++] = cached[i];
+        }
+        *total = out;
+        if (age > CACHE_SOFT && !ref_recently(query)) {
+            char *q = malloc(strlen(query) + 1);
+            if (q) {
+                strcpy(q, query);
+                pthread_t th;
+                if (pthread_create(&th, NULL, cache_refresh, q) == 0) { pthread_detach(th); ref_mark(query); }
+                else free(q);
+            }
+        }
+        if (verbose) logf_("кэш: \"%s\" — %d записей, возраст %lld мин", query, out, age / 60);
+        return out;
+    }
+
+    int n = indexer_fetch(query, res, max, total, max_quality, sdr_only, allow_unknown, verbose);
+    if (n > 0) cache_store(query, res, n);
+    return n;
+}
+
+/* ------------------------------------------------------- портал для xreal-plex
+ *
+ * Отвечаем теми же путями, что xreal-bridge в режиме torsher, только вместо
+ * контейнера с постерами — список из индексатора и поток прямо из xtorr.
+ * Метка ratingKey = "x<N>", N — позиция в кэше каталога этого процесса.
+ */
+
+#define CAT_MAX 240
+typedef struct {
+    char title[280];
+    char magnet[900];
+    char tracker[24];
+    char codec[8];
+    long long size;
+    int quality;
+} cat_item_t;
+
+static cat_item_t g_cat[CAT_MAX];
+static int g_ncat;
+static pthread_mutex_t g_cat_m = PTHREAD_MUTEX_INITIALIZER;
+static int g_stream_port;
+static const char *g_argv0 = "xtorr";
+static pid_t g_worker;
+static char g_worker_mag[900];
+static char g_portal_peer[64];   /* --portal-peer: пир напрямую, для тестов по USB-линку */
+
+static void xml_esc(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (const char *p = in; *p && o + 8 < cap; p++) {
+        const char *rep = NULL;
+        switch (*p) {
+        case '&': rep = "&amp;"; break;
+        case '<': rep = "&lt;"; break;
+        case '>': rep = "&gt;"; break;
+        case '"': rep = "&quot;"; break;
+        case '\'': rep = "&apos;"; break;
+        default: out[o++] = *p; continue;
+        }
+        size_t n = strlen(rep);
+        memcpy(out + o, rep, n);
+        o += n;
+    }
+    out[o] = 0;
+}
+
+/* положить результаты поиска в каталог, вернуть сколько положили */
+static int cat_fill(const char *query, int maxq, int64_t start, int64_t size) {
+    static jres_t res[64];
+    static pthread_mutex_t rm = PTHREAD_MUTEX_INITIALIZER;
+    int total = 0;
+    pthread_mutex_lock(&rm);
+    int n = indexer_search(query, res, 64, &total, maxq, 1, 1, 0);
+    pthread_mutex_lock(&g_cat_m);
+    g_ncat = 0;
+    for (int i = 0; i < n && g_ncat < CAT_MAX; i++) {
+        cat_item_t *c = &g_cat[g_ncat++];
+        snprintf(c->title, sizeof c->title, "%s", res[i].title);
+        snprintf(c->magnet, sizeof c->magnet, "%s", res[i].magnet);
+        snprintf(c->tracker, sizeof c->tracker, "%s", res[i].tracker);
+        snprintf(c->codec, sizeof c->codec, "%s", res[i].codec);
+        c->size = res[i].size;
+        c->quality = res[i].quality;
+    }
+    int have = g_ncat;
+    pthread_mutex_unlock(&g_cat_m);
+    pthread_mutex_unlock(&rm);
+    (void)start; (void)size;
+    return have;
+}
+
+static void item_xml(char *out, size_t cap, const char *rk, const char *title,
+                     int quality, long long size, const char *codec,
+                     long long pos_ms, long long dur_ms) {
+    char t2[600];
+    xml_esc(title, t2, sizeof t2);
+    char extra[160] = "";
+    if (dur_ms > 0) snprintf(extra, sizeof extra, " duration=\"%lld\"", dur_ms);
+    char off[64] = "";
+    if (pos_ms > 0) snprintf(off, sizeof off, " viewOffset=\"%lld\"", pos_ms);
+    snprintf(out, cap,
+             "<Video ratingKey=\"%s\" key=\"/library/metadata/%s\" type=\"movie\" "
+             "title=\"%s\"%s%s summary=\"%dp · %.1f ГБ · %s\"/>",
+             rk, rk, t2, extra, off, quality, size / 1073741824.0, codec);
+}
+
+static void cat_item_xml(char *out, size_t cap, int idx) {
+    char rk[16];
+    snprintf(rk, sizeof rk, "x%d", idx);
+    pthread_mutex_lock(&g_cat_m);
+    item_xml(out, cap, rk, g_cat[idx].title, g_cat[idx].quality, g_cat[idx].size,
+             g_cat[idx].codec, 0, 0);
+    pthread_mutex_unlock(&g_cat_m);
+}
+
+static void hist_item_xml(char *out, size_t cap, int idx) {
+    char rk[16];
+    snprintf(rk, sizeof rk, "h%d", idx);
+    pthread_mutex_lock(&g_hist_m);
+    item_xml(out, cap, rk, g_hist[idx].title, g_hist[idx].quality, g_hist[idx].size,
+             g_hist[idx].codec[0] ? g_hist[idx].codec : "x264",
+             g_hist[idx].pos_ms, g_hist[idx].dur_ms);
+    pthread_mutex_unlock(&g_hist_m);
+}
+
+/* воркер: отдельный процесс xtorr, который держит поток на своём порту */
+static void worker_start(const char *magnet) {
+    if (g_worker && !strcmp(g_worker_mag, magnet)) return;
+    if (g_worker) {
+        kill(g_worker, SIGTERM);
+        usleep(300000);
+        kill(g_worker, SIGKILL);
+        waitpid(g_worker, NULL, WNOHANG);
+        g_worker = 0;
+    }
+    pid_t p = fork();
+    if (p < 0) { logf_("портал: fork: %s", strerror(errno)); return; }
+    if (p == 0) {
+        int fd = open("/usrdata/xtorr/portal-worker.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) fd = open("/tmp/xtorr-worker.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+        char sp[16];
+        snprintf(sp, sizeof sp, "%d", g_stream_port);
+        if (g_portal_peer[0])
+            execl(g_argv0, "xtorr", "--magnet", magnet, "--port", sp, "--strict", "--worker",
+                  "--peer", g_portal_peer, (char *)NULL);
+        execl(g_argv0, "xtorr", "--magnet", magnet, "--port", sp, "--strict", "--worker", (char *)NULL);
+        _exit(127);
+    }
+    g_worker = p;
+    snprintf(g_worker_mag, sizeof g_worker_mag, "%s", magnet);
+    logf_("портал: воркер pid %d, поток на порту %d", (int)p, g_stream_port);
+}
+
+static int qs_get(const char *q, const char *key, char *out, size_t cap) {
+    size_t kl = strlen(key);
+    const char *p = q;
+    while (p && *p) {
+        if (!strncmp(p, key, kl) && p[kl] == '=') {
+            const char *v = p + kl + 1;
+            size_t n = strcspn(v, "& \r\n");
+            url_decode(v, n, out, cap);
+            return 1;
+        }
+        p = strchr(p, '&');
+        if (p) p++;
+    }
+    return 0;
+}
+
+static void portal_reply(int fd, const char *body) {
+    char hdr[256];
+    int n = snprintf(hdr, sizeof hdr,
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                     strlen(body));
+    send_all(fd, hdr, (size_t)n);
+    send_all(fd, body, strlen(body));
+}
+
+/* разделы: запросы-заготовки, реальная работа — поиск */
+static const struct { const char *key; const char *title; const char *query; } SECTIONS[] = {
+    { "trendy", "Новинки", "2025" },
+    { "movies", "Фильмы", "BDRip 1080p" },
+    { "recent", "Смотрели", NULL },
+    { "series", "Сериалы", "сезон" },
+};
+
+static void portal_request(int fd) {
+    char req[8192];
+    int n = 0;
+    while (n < (int)sizeof req - 1) {
+        if (readn_to(fd, req + n, 1, 5000) != 1) break;
+        if (req[n] == '\n' && n >= 3 && req[n - 1] == '\r' && req[n - 2] == '\n' && req[n - 3] == '\r') break;
+        n++;
+    }
+    req[n] = 0;
+
+    char path[1024] = "";
+    if (sscanf(req, "%*s %1023s", path) != 1) { close(fd); return; }
+    char *q = strchr(path, '?');
+    if (q) *q++ = 0;
+    else q = "";
+
+    static char body[64 * 1024];
+    static pthread_mutex_t bm = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&bm);
+    body[0] = 0;
+
+    if (!strcmp(path, "/") || !strcmp(path, "/status") || !strcmp(path, "/identity")) {
+        snprintf(body, sizeof body,
+                 "<MediaContainer machineIdentifier=\"xreal-xtorr\" signedIn=\"1\" configured=\"1\"/>\n");
+    } else if (!strcmp(path, "/library/sections")) {
+        size_t o = 0;
+        o += (size_t)snprintf(body + o, sizeof body - o, "<MediaContainer size=\"%zu\">\n",
+                              sizeof SECTIONS / sizeof SECTIONS[0]);
+        for (size_t i = 0; i < sizeof SECTIONS / sizeof SECTIONS[0]; i++)
+            o += (size_t)snprintf(body + o, sizeof body - o,
+                                  "<Directory key=\"%s\" type=\"movie\" title=\"%s\"/>\n",
+                                  SECTIONS[i].key, SECTIONS[i].title);
+        snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
+    } else if (!strncmp(path, "/library/sections/", 18) && !strcmp(path + strlen(path) - 4, "/all")) {
+        char sec[32] = "";
+        sscanf(path + 18, "%31[^/]", sec);
+        const char *query = NULL;
+        int is_recent = 0;
+        for (size_t i = 0; i < sizeof SECTIONS / sizeof SECTIONS[0]; i++)
+            if (!strcmp(sec, SECTIONS[i].key)) {
+                query = SECTIONS[i].query;
+                is_recent = (query == NULL);
+            }
+        if (is_recent) {
+            pthread_mutex_lock(&g_hist_m);
+            int have = g_nhist;
+            size_t o = (size_t)snprintf(body, sizeof body,
+                                        "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
+            for (int i = 0; i < have && o < sizeof body - 1024; i++) {
+                char item[1024];
+                hist_item_xml(item, sizeof item, i);
+                o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
+            }
+            pthread_mutex_unlock(&g_hist_m);
+            snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
+            portal_reply(fd, body);
+            pthread_mutex_unlock(&bm);
+            close(fd);
+            return;
+        }
+        int have = 0;
+        if (query) have = cat_fill(query, 1080, 0, 40);
+        size_t o = (size_t)snprintf(body, sizeof body, "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
+        for (int i = 0; i < have && o < sizeof body - 1024; i++) {
+            char item[1024];
+            cat_item_xml(item, sizeof item, i);
+            o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
+        }
+        snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
+    } else if (!strcmp(path, "/hubs/search") || !strcmp(path, "/search")) {
+        char query[256] = "";
+        qs_get(q, "query", query, sizeof query);
+        int have = query[0] ? cat_fill(query, 1080, 0, 40) : 0;
+        logf_("портал: поиск \"%s\" -> %d", query, have);
+        size_t o = (size_t)snprintf(body, sizeof body, "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
+        for (int i = 0; i < have && o < sizeof body - 1024; i++) {
+            char item[1024];
+            cat_item_xml(item, sizeof item, i);
+            o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
+        }
+        snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
+    } else if (!strncmp(path, "/library/metadata/", 18)) {
+        int idx = atoi(path + 19);
+        int is_hist = path[18] == 'h';
+        char title[600] = "", mag[900] = "";
+        int ok = 0;
+        long long pos = 0, dur = 0;
+        if (is_hist) {
+            pthread_mutex_lock(&g_hist_m);
+            if (idx >= 0 && idx < g_nhist) {
+                ok = 1;
+                xml_esc(g_hist[idx].title, title, sizeof title);
+                snprintf(mag, sizeof mag, "%s", g_hist[idx].magnet);
+                pos = g_hist[idx].pos_ms;
+                dur = g_hist[idx].dur_ms;
+            }
+            pthread_mutex_unlock(&g_hist_m);
+        } else {
+            pthread_mutex_lock(&g_cat_m);
+            if (idx >= 0 && idx < g_ncat) {
+                ok = 1;
+                xml_esc(g_cat[idx].title, title, sizeof title);
+                snprintf(mag, sizeof mag, "%s", g_cat[idx].magnet);
+            }
+            pthread_mutex_unlock(&g_cat_m);
+        }
+        if (!ok) {
+            snprintf(body, sizeof body, "<MediaContainer size=\"0\"/>\n");
+        } else {
+            worker_start(mag);
+            char stream[128];
+            snprintf(stream, sizeof stream, "http://127.0.0.1:%d/stream", g_stream_port);
+            char rk[16];
+            snprintf(rk, sizeof rk, "%c%d", is_hist ? 'h' : 'x', idx);
+            snprintf(body, sizeof body,
+                     "<MediaContainer size=\"1\">\n"
+                     "<Video ratingKey=\"%s\" key=\"/library/metadata/%s\" type=\"movie\" title=\"%s\""
+                     " duration=\"%lld\" viewOffset=\"%lld\">\n"
+                     "<Media id=\"1\" duration=\"%lld\"><Part id=\"1\" key=\"%s\" file=\"%s\"/></Media>\n"
+                     "</Video>\n</MediaContainer>\n",
+                     rk, rk, title, dur, pos, dur, stream, title);
+        }
+    } else if (!strcmp(path, "/library/recentlyAdded") || !strcmp(path, "/hubs/continueWatching/items")) {
+        pthread_mutex_lock(&g_hist_m);
+        int have = g_nhist;
+        size_t o = (size_t)snprintf(body, sizeof body, "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
+        for (int i = 0; i < have && o < sizeof body - 1024; i++) {
+            char item[1024];
+            hist_item_xml(item, sizeof item, i);
+            o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
+        }
+        pthread_mutex_unlock(&g_hist_m);
+        snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
+    } else if (!strcmp(path, "/:/timeline") || !strcmp(path, "/:/scrobble")) {
+        char key[96] = "", tbuf[32] = "", dbuf[32] = "";
+        qs_get(q, "key", key, sizeof key);
+        if (!key[0]) qs_get(q, "ratingKey", key, sizeof key);
+        qs_get(q, "time", tbuf, sizeof tbuf);
+        qs_get(q, "duration", dbuf, sizeof dbuf);
+        long long pos = atoll(tbuf), dur = atoll(dbuf);
+        /* xreal-plex присылает key=/library/metadata/x3, бывает и просто x3 */
+        char *slash = strrchr(key, '/');
+        if (slash) memmove(key, slash + 1, strlen(slash + 1) + 1);
+        int idx = atoi(key + 1);
+        if (key[0] == 'x') {
+            pthread_mutex_lock(&g_cat_m);
+            if (idx >= 0 && idx < g_ncat) {
+                char ih[64];
+                magnet_ih(g_cat[idx].magnet, ih, sizeof ih);
+                pthread_mutex_unlock(&g_cat_m);
+                hist_touch(ih, g_cat[idx].title, g_cat[idx].magnet, g_cat[idx].quality,
+                           g_cat[idx].size, pos, dur);
+            } else {
+                pthread_mutex_unlock(&g_cat_m);
+            }
+        } else if (key[0] == 'h') {
+            pthread_mutex_lock(&g_hist_m);
+            if (idx >= 0 && idx < g_nhist) {
+                hist_t *h = &g_hist[idx];
+                char title[280], mag[900], ih[64];
+                snprintf(title, sizeof title, "%s", h->title);
+                snprintf(mag, sizeof mag, "%s", h->magnet);
+                snprintf(ih, sizeof ih, "%s", h->ih);
+                int qual = h->quality;
+                long long sz = h->size;
+                pthread_mutex_unlock(&g_hist_m);
+                hist_touch(ih, title, mag, qual, sz, pos, dur);
+            } else {
+                pthread_mutex_unlock(&g_hist_m);
+            }
+        }
+        logf_("портал: отметка %s pos=%lld dur=%lld", key, pos, dur);
+        snprintf(body, sizeof body, "<MediaContainer size=\"0\"/>\n");
+    } else if (!strcmp(path, "/video/:/transcode/universal/decision")) {
+        snprintf(body, sizeof body, "<MediaContainer generalDecisionCode=\"1000\" size=\"0\"/>\n");
+    } else if (!strcmp(path, "/:/scrobble") || !strcmp(path, "/:/timeline")) {
+        snprintf(body, sizeof body, "<MediaContainer size=\"0\"/>\n");
+    } else if (!strncmp(path, "/photo/", 7)) {
+        snprintf(body, sizeof body, "<MediaContainer size=\"0\"/>\n");
+    } else {
+        snprintf(body, sizeof body, "<MediaContainer size=\"0\"/>\n");
+    }
+
+    portal_reply(fd, body);
+    pthread_mutex_unlock(&bm);
+    close(fd);
+}
+
+static void *portal_conn(void *arg) {
+    portal_request((int)(intptr_t)arg);
+    return NULL;
+}
+
+static void portal_signal(int sig) {
+    (void)sig;
+    if (g_worker) { kill(g_worker, SIGTERM); usleep(200000); kill(g_worker, SIGKILL); }
+    _exit(0);
+}
+
+static int portal_run(int port) {
+    g_stream_port = port + 1;
+    signal(SIGTERM, portal_signal);
+    signal(SIGINT, portal_signal);
+    indexer_base();
+    hist_dir();
+    hist_load();
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = htonl(g_bind_addr);
+    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        logf_("портал: bind %d: %s", port, strerror(errno));
+        return 1;
+    }
+    listen(ls, 8);
+    logf_("портал: http://169.254.1.1:%d (поток на %d)", port, g_stream_port);
+    while (!g_stop) {
+        struct pollfd pf = { ls, POLLIN, 0 };
+        if (poll(&pf, 1, 500) <= 0) continue;
+        int c = accept(ls, NULL, NULL);
+        if (c < 0) continue;
+        pthread_t th;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, 512 * 1024);
+        if (pthread_create(&th, &at, portal_conn, (void *)(intptr_t)c) == 0) pthread_detach(th);
+        else close(c);
+        pthread_attr_destroy(&at);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *torrent = NULL, *magnet = NULL, *fname = NULL, *workdir = "/usrdata/xtorr";
     const char *search = NULL;
@@ -1896,6 +2718,23 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--search") && i + 1 < argc) search = argv[++i];
         else if (!strcmp(argv[i], "--pick") && i + 1 < argc) pick = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--quality") && i + 1 < argc) maxq = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--portal")) g_portal = 1;
+        else if (!strcmp(argv[i], "--worker")) g_is_worker = 1;
+        else if (!strcmp(argv[i], "--portal-peer") && i + 1 < argc) {
+            snprintf(g_portal_peer, sizeof g_portal_peer, "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--seed-magnet") && i + 1 < argc) {
+            /* тестовая запись в каталоге: проверить портал без интернета */
+            if (g_ncat < CAT_MAX) {
+                cat_item_t *c = &g_cat[g_ncat];
+                snprintf(c->title, sizeof c->title, "тестовая раздача %d", g_ncat);
+                snprintf(c->magnet, sizeof c->magnet, "%s", argv[++i]);
+                snprintf(c->codec, sizeof c->codec, "%s", "x264");
+                c->quality = 1080;
+                g_ncat++;
+            } else {
+                i++;
+            }
+        }
         else if (!strcmp(argv[i], "--strict")) g_strict = 1;
         else if (!strcmp(argv[i], "--no-probe")) g_probe = 0;
         else if (!strcmp(argv[i], "--any-codec")) allow_unknown = 0;
@@ -1919,6 +2758,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--verbose")) g_verbose = 1;
         else { usage(); return 2; }
     }
+    g_argv0 = argv[0];
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (g_portal) return portal_run(port);
     if (!torrent && !magnet && !search) { usage(); return 2; }
     g_port = port;
     if (want_peers > MAXPEERS) want_peers = MAXPEERS;
@@ -2052,11 +2894,22 @@ int main(int argc, char **argv) {
         } else {
             g_probe_done = 1;
         }
+        /* порт занимаем сразу: плеер подключается, пока идёт проба, и ждёт в
+         * обработчике, а не получает отказ в соединении */
+        pthread_t hs;
+        if (pthread_create(&hs, NULL, http_server, (void *)(intptr_t)g_port) == 0) pthread_detach(hs);
+        g_http_started = 1;
     }
 
     long long last_report = now_ms(), last_bytes = 0;
+    pid_t parent_pid = getppid();
     while (!g_stop) {
         usleep(300000);
+        /* воркер портала: родитель умер — выходим, чтобы не осталось копий */
+        if (g_is_worker && getppid() != parent_pid) {
+            logf_("воркер: портал закрылся, выхожу");
+            break;
+        }
         pthread_mutex_lock(&g_start_m);
         while (g_npeers < want_peers) {
             int best = -1;
@@ -2089,11 +2942,7 @@ int main(int argc, char **argv) {
         }
         pthread_mutex_unlock(&g_start_m);
 
-        if (!g_download && !g_http_started && g_probe_done) {
-            pthread_t hs;
-            g_http_started = 1;
-            if (pthread_create(&hs, NULL, http_server, (void *)(intptr_t)g_port) == 0) pthread_detach(hs);
-        }
+
 
         if (now_ms() - last_report > 5000) {
             long long db = S.verified_bytes - last_bytes;
