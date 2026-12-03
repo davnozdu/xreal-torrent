@@ -2513,8 +2513,7 @@ static void portal_request(int fd) {
                 is_recent = (query == NULL);
             }
         if (is_recent) {
-            pthread_mutex_lock(&g_hist_m);
-            int have = g_nhist;
+            int have = g_nhist;      /* hist_item_xml берёт мьютекс сам */
             size_t o = (size_t)snprintf(body, sizeof body,
                                         "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
             for (int i = 0; i < have && o < sizeof body - 1024; i++) {
@@ -2522,7 +2521,6 @@ static void portal_request(int fd) {
                 hist_item_xml(item, sizeof item, i);
                 o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
             }
-            pthread_mutex_unlock(&g_hist_m);
             snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
             portal_reply(fd, body);
             pthread_mutex_unlock(&bm);
@@ -2592,7 +2590,6 @@ static void portal_request(int fd) {
                      rk, rk, title, dur, pos, dur, stream, title);
         }
     } else if (!strcmp(path, "/library/recentlyAdded") || !strcmp(path, "/hubs/continueWatching/items")) {
-        pthread_mutex_lock(&g_hist_m);
         int have = g_nhist;
         size_t o = (size_t)snprintf(body, sizeof body, "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
         for (int i = 0; i < have && o < sizeof body - 1024; i++) {
@@ -2600,7 +2597,6 @@ static void portal_request(int fd) {
             hist_item_xml(item, sizeof item, i);
             o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
         }
-        pthread_mutex_unlock(&g_hist_m);
         snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
     } else if (!strcmp(path, "/:/timeline") || !strcmp(path, "/:/scrobble")) {
         char key[96] = "", tbuf[32] = "", dbuf[32] = "";
