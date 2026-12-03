@@ -58,7 +58,7 @@
 #define FALLOC_FL_PUNCH_HOLE 0x02
 #endif
 
-#define MAXPEERS      400
+#define MAXPEERS      150
 #define MAXCAND       1024
 #define MAXTRK        16
 #define BLK           16384
@@ -2565,6 +2565,20 @@ static void *http_conn(void *arg) {
     return NULL;
 }
 
+
+/* На очках 244 МБ памяти: обычный 8-мегабайтный стек на каждый поток пира
+   съедает адресное пространство и упирается в OOM. 128 КБ хватает с запасом. */
+static int thread_small(void *(*fn)(void *), void *arg) {
+    pthread_attr_t at;
+    pthread_t th;
+    if (pthread_attr_init(&at) != 0) return -1;
+    pthread_attr_setstacksize(&at, 128 * 1024);
+    int rc = pthread_create(&th, &at, fn, arg);
+    pthread_attr_destroy(&at);
+    if (rc == 0) pthread_detach(th);
+    return rc;
+}
+
 static void *http_server(void *arg) {
     int port = (int)(intptr_t)arg;
     int ls = socket(AF_INET, SOCK_STREAM, 0);
@@ -2594,10 +2608,7 @@ static void *http_server(void *arg) {
         int c = accept(ls, NULL, NULL);
         if (c < 0) continue;
         g_last_req = now_ms();
-        pthread_t th;
-        if (pthread_create(&th, NULL, http_conn, (void *)(intptr_t)c) == 0)
-            pthread_detach(th);
-        else
+        if (thread_small(http_conn, (void *)(intptr_t)c) != 0)
             close(c);
     }
     close(ls);
@@ -4024,7 +4035,7 @@ int main(int argc, char **argv) {
             g_peer_slot_busy[slot] = 1;
             g_npeers++;
             pthread_t pth;
-            if (pthread_create(&pth, NULL, peer_thread, sp) == 0) {
+            if (thread_small(peer_thread, sp) == 0) {
                 pthread_detach(pth);
             } else {
                 free(sp);
