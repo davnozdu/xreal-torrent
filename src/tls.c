@@ -62,6 +62,45 @@ static int parse_url(const char *url, char *host, size_t hcap, int *port, char *
 }
 
 /* GET https://host/path -> тело ответа в out (строка, NUL в конце) */
+/* ---------------------------------------------------------------- дата сервера */
+static time_t g_srv_time;
+
+time_t tls_server_time(void) { return g_srv_time; }
+
+/* "Thu, 03 Dec 2026 15:45:27 GMT" -> time_t (UTC) */
+static time_t http_date_parse(const char *s) {
+    static const char *mon[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    char wd[8], mo[8];
+    int d = 0, y = 0, hh = 0, mm = 0, ss = 0;
+    if (sscanf(s, "%3[a-zA-Z], %d %3[a-zA-Z] %d %d:%d:%d", wd, &d, mo, &y, &hh, &mm, &ss) != 7) return 0;
+    int m = -1;
+    for (int i = 0; i < 12; i++) if (!strcmp(mo, mon[i])) { m = i; break; }
+    if (m < 0 || y < 2000 || d < 1 || d > 31) return 0;
+    struct tm tm;
+    memset(&tm, 0, sizeof tm);
+    tm.tm_year = y - 1900; tm.tm_mon = m; tm.tm_mday = d;
+    tm.tm_hour = hh; tm.tm_min = mm; tm.tm_sec = ss;
+    return timegm(&tm);
+}
+
+static void grab_server_date(const char *head) {
+    const char *p = head;
+    while (p && *p) {
+        const char *e = strstr(p, "\r\n");
+        const char *line = p;
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n > 5 && !strncasecmp(line, "date:", 5)) {
+            const char *v = line + 5;
+            while (*v == ' ') v++;
+            time_t tt = http_date_parse(v);
+            if (tt) g_srv_time = tt;
+            return;
+        }
+        if (!e) break;
+        p = e + 2;
+    }
+}
+
 int tls_https_get(const char *url, char *out, size_t cap, int timeout_ms, int verbose) {
     char host[256], path[1024];
     int port = 443;
@@ -136,6 +175,15 @@ int tls_https_get(const char *url, char *out, size_t cap, int timeout_ms, int ve
         if (verbose) fprintf(stderr, "tls: ошибка движка %d\n", bad);
         return -1;
     }
+    /* дата сервера — источник времени, если у устройства часы уехали */
+    char *hdr_end = strstr(out, "\r\n\r\n");
+    if (hdr_end) {
+        char save = *hdr_end;
+        *hdr_end = 0;
+        grab_server_date(out);
+        *hdr_end = save;
+    }
+
     /* срезаем заголовки */
     char *body = strstr(out, "\r\n\r\n");
     if (!body) return -1;

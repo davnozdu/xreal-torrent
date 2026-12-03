@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
@@ -636,6 +637,8 @@ static int g_portal = 0;
 static int g_is_worker = 0;
 static int g_net_timeout = 12000;   /* сколько ждём индексатор; портал ставит 3000 */        /* отказ, если кодек не H.264 */          /* качать целиком, без HTTP-сервера */
 static char g_out[512];             /* куда положить готовый файл */
+static int g_time_sync;
+static char g_time_url[300];
 static unsigned int g_bind_addr = 0;    /* 0.0.0.0: на очках у lo вообще нет адреса */
 
 static int file_complete(void) {
@@ -1594,6 +1597,8 @@ static void cache_store(const char *query, const jres_t *r, int n) {
 #define CACHE_TTL 86400
 #define CACHE_SOFT 3600
 
+static void time_sync_from_server(int quiet);
+
 static int indexer_fetch(const char *query, jres_t *res, int max, int *total,
                          int max_quality, int sdr_only, int allow_unknown, int verbose) {
     char enc[1200], url[1600];
@@ -1607,6 +1612,7 @@ static int indexer_fetch(const char *query, jres_t *res, int max, int *total,
         logf_("индексатор: запрос не удался (%s)", url);
         return -1;
     }
+    time_sync_from_server(0);
     static jres_t all[256];
     static pthread_mutex_t sm = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&sm);
@@ -2062,7 +2068,11 @@ static void usage(void) {
     fprintf(stderr,
             "xtorr (--torrent FILE | --magnet URI) [--file N | --file-name STR] [--port 8090]\n"
             "      [--workdir DIR] [--window MB] [--peers N] [--max-mb N]\n"
-            "      [--peer IP:PORT] [--bind-any] [--download [--out FILE]] [--verbose]\n");
+            "      [--peer IP:PORT] [--bind-any] [--download [--out FILE]] [--verbose]\n"
+            "      [--portal [--port 8120]] [--time-sync [URL]]\n"
+            "\n"
+            "  --time-sync  выставить часы по заголовку Date любого HTTPS-ответа\n"
+            "               (у очков нет RTC, до появления интернета время уезжает)\n");
 }
 
 
@@ -2547,6 +2557,25 @@ static int low_eq(const char *a, const char *b) {
     }
 }
 
+/* Часы: интернет на очках появляется позже загрузки, и время уезжает на год.
+   Любой наш HTTPS-ответ несёт дату сервера — по ней и выставляем время. */
+static int time_set_from(time_t srv, int quiet) {
+    if (srv < 1600000000) return 0;         /* до 2020 — мусор */
+    time_t now = time(NULL);
+    long long d = (long long)srv - (long long)now;
+    if (d > -120 && d < 120) return 0;      /* и так верно */
+    struct timeval tv;
+    tv.tv_sec = srv;
+    tv.tv_usec = 0;
+    if (settimeofday(&tv, NULL) != 0) return 0;
+    if (!quiet) logf_("часы: подтянуты по серверу (%+lld с)", d);
+    return 1;
+}
+
+static void time_sync_from_server(int quiet) {
+    time_set_from(tls_server_time(), quiet);
+}
+
 static void lower_copy(const char *src, char *dst, size_t cap) {
     size_t j = 0;
     for (const char *s = src; *s && j + 1 < cap; s++)
@@ -2923,6 +2952,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--quality") && i + 1 < argc) maxq = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--portal")) { g_portal = 1; g_net_timeout = 3000; }
         else if (!strcmp(argv[i], "--worker")) g_is_worker = 1;
+        else if (!strcmp(argv[i], "--time-sync")) {
+            /* разово: взять дату с сервера и выставить часы (зовётся из net.sh) */
+            g_time_sync = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-') snprintf(g_time_url, sizeof g_time_url, "%s", argv[++i]);
+        }
         else if (!strcmp(argv[i], "--portal-peer") && i + 1 < argc) {
             snprintf(g_portal_peer, sizeof g_portal_peer, "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--seed-magnet") && i + 1 < argc) {
@@ -2963,6 +2997,26 @@ int main(int argc, char **argv) {
     }
     g_argv0 = argv[0];
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (g_time_sync) {
+        /* сначала пробуем адрес, который дали, потом индексатор, потом лёгкий чужой хост */
+        char urls[3][320];
+        int nu = 0;
+        if (g_time_url[0]) snprintf(urls[nu++], sizeof urls[0], "%s", g_time_url);
+        snprintf(urls[nu++], sizeof urls[0], "%s/", indexer_base());
+        snprintf(urls[nu++], sizeof urls[0], "https://cloudflare.com/cdn-cgi/trace");
+        char body[2048];
+        for (int i = 0; i < nu; i++) {
+            tls_https_get(urls[i], body, sizeof body, 8000, 0);
+            if (tls_server_time() >= 1600000000) {
+                int moved = time_set_from(tls_server_time(), 0);
+                printf("часы: %s, %s\n", moved ? "выставлены по серверу" : "уже верные",
+                       urls[i]);
+                return 0;
+            }
+        }
+        printf("часы: сервер времени недоступен\n");
+        return 1;
+    }
     if (g_portal) return portal_run(port);
     if (!torrent && !magnet && !search) { usage(); return 2; }
     g_port = port;
