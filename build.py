@@ -79,7 +79,7 @@ def main():
     subprocess.run(arcmd + ["rcs", lib] + bobj, check=True)
 
     print("xtorr: собираю")
-    srcs = [os.path.join(ROOT, "src", f) for f in ("xtorr.c", "tls.c", "dht.c")]
+    srcs = [os.path.join(ROOT, "src", f) for f in ("xtorr.c", "tls.c", "dht.c", "mse.c")]
     xobj = compile_all(ccc, srcs, os.path.join(objroot, "xtorr"),
                        target + inc + ["-O2", "-Wall", "-Wextra", "-Wno-unused-parameter"],
                        a.jobs)
