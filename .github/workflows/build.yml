@@ -1,0 +1,45 @@
+name: build-arm64
+
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zig (даёт musl-сисколлы и статическую линковку под aarch64)
+        run: |
+          pip install ziglang
+          ZIGBIN=$(python3 -c "import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),'zig'))")
+          chmod +x "$ZIGBIN"
+          mkdir -p "$HOME/bin"
+          ln -sf "$ZIGBIN" "$HOME/bin/zig"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/zig" version
+
+      - name: Build xtorr (aarch64, musl, static, + BearSSL)
+        run: |
+          python3 build.py
+          file dist/xtorr
+          ls -l dist/xtorr
+          sha256sum dist/xtorr > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtorr-arm64
+          path: |
+            dist/xtorr
+            dist/SHA256SUMS.txt
+
+      - name: Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/xtorr
+            dist/SHA256SUMS.txt
