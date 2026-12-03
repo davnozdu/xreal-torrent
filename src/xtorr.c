@@ -633,7 +633,8 @@ static int g_download = 0;
 static int g_probe = 1;         /* проверять кодек первых 4 МБ */
 static int g_strict = 0;
 static int g_portal = 0;
-static int g_is_worker = 0;        /* отказ, если кодек не H.264 */          /* качать целиком, без HTTP-сервера */
+static int g_is_worker = 0;
+static int g_net_timeout = 12000;   /* сколько ждём индексатор; портал ставит 3000 */        /* отказ, если кодек не H.264 */          /* качать целиком, без HTTP-сервера */
 static char g_out[512];             /* куда положить готовый файл */
 static unsigned int g_bind_addr = 0;    /* 0.0.0.0: на очках у lo вообще нет адреса */
 
@@ -1275,6 +1276,7 @@ static const char *indexer_base(void);
 
 typedef struct {
     char title[300];
+    char name[220];         /* чистое название фильма от jacred — по нему группируем раздачи */
     char magnet[900];
     char tracker[40];
     long long size;
@@ -1420,7 +1422,7 @@ static int json_parse_results(const char *js, jres_t *out, int max, int *total) 
             if (!colon) break;
             const char *v = json_ws(colon + 1);
             if (!strcmp(key, "title")) json_str(v, r.title, sizeof r.title);
-            else if (!strcmp(key, "name")) { if (!r.title[0]) json_str(v, r.title, sizeof r.title); }
+            else if (!strcmp(key, "name")) json_str(v, r.name, sizeof r.name);
             else if (!strcmp(key, "magnet")) json_str(v, r.magnet, sizeof r.magnet);
             else if (!strcmp(key, "tracker")) json_str(v, r.tracker, sizeof r.tracker);
             else if (!strcmp(key, "size")) r.size = atoll(v);
@@ -1514,8 +1516,15 @@ static int cache_load(const char *query, jres_t *res, int max, long long *age_s)
     if (!f) return -1;
     struct stat st;
     if (fstat(fileno(f), &st) == 0) *age_s = (long long)time(NULL) - (long long)st.st_mtime;
+    /* на очках часы уезжают на год вперёд (нет RTC): такой «возраст» не про кэш */
+    if (*age_s < -60 || *age_s > 30LL * 86400) {
+        *age_s = 0;
+        utime(path, NULL);
+    }
     char line[1600];
-    if (!fgets(line, sizeof line, f) || strncmp(line, "#xtorr1", 7)) { fclose(f); return -1; }
+    if (!fgets(line, sizeof line, f)) { fclose(f); return -1; }
+    int v2 = !strncmp(line, "#xtorr2", 7);
+    if (!v2 && strncmp(line, "#xtorr1", 7)) { fclose(f); return -1; }
     int n = 0;
     while (n < max && fgets(line, sizeof line, f)) {
         jres_t *r = &res[n];
@@ -1544,6 +1553,18 @@ static int cache_load(const char *query, jres_t *res, int max, long long *age_s)
         tab = strchr(p, '\t');
         if (!tab) break;
         *tab++ = 0;
+        if (v2) {   /* seeds, film, title */
+            r->seeds = atoll(p);
+            p = tab;
+            tab = strchr(p, '\t');
+            if (!tab) break;
+            *tab++ = 0;
+            snprintf(r->name, sizeof r->name, "%s", p);
+            p = tab;
+            tab = strchr(p, '\t');
+            if (!tab) break;
+            *tab++ = 0;
+        }
         snprintf(r->title, sizeof r->title, "%s", p);
         p = tab;
         p[strcspn(p, "\r\n")] = 0;
@@ -1560,10 +1581,11 @@ static void cache_store(const char *query, const jres_t *r, int n) {
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "#xtorr1\t%016llx\t%d\n", fp_jres(r, n), n);
+    fprintf(f, "#xtorr2\t%016llx\t%d\n", fp_jres(r, n), n);
     for (int i = 0; i < n; i++)
-        fprintf(f, "%d\t%lld\t%s\t%s\t%s\t%s\n", r[i].quality, r[i].size, r[i].tracker,
-                r[i].codec, r[i].title, r[i].magnet);
+        fprintf(f, "%d\t%lld\t%s\t%s\t%lld\t%s\t%s\t%s\n", r[i].quality, r[i].size,
+                r[i].tracker, r[i].codec, r[i].seeds, r[i].name[0] ? r[i].name : r[i].title,
+                r[i].title, r[i].magnet);
     fclose(f);
     rename(tmp, path);
 }
@@ -1580,7 +1602,7 @@ static int indexer_fetch(const char *query, jres_t *res, int max, int *total,
     snprintf(url, sizeof url, "%s/api/v1.0/torrents?search=%s", base, enc);
 
     static char body[4 << 20];
-    int n = tls_https_get(url, body, sizeof body, 25000, verbose);
+    int n = tls_https_get(url, body, sizeof body, g_net_timeout, verbose);
     if (n <= 0) {
         logf_("индексатор: запрос не удался (%s)", url);
         return -1;
@@ -2312,12 +2334,26 @@ static int indexer_search(const char *query, jres_t *res, int max, int *total,
 #define CAT_MAX 240
 typedef struct {
     char title[280];
+    char film[220];         /* название фильма без качества и трекера */
     char magnet[900];
     char tracker[24];
     char codec[8];
     long long size;
+    long long seeds;
     int quality;
+    int year;
 } cat_item_t;
+
+/* фильм = карточка в разделе, раздачи одного фильма = список источников */
+#define FILM_MAX CAT_MAX
+typedef struct {
+    char title[240];
+    char low[200];
+    int first, count, bestq;
+} film_t;
+
+static film_t g_films[FILM_MAX];
+static int g_nfilms;
 
 static cat_item_t g_cat[CAT_MAX];
 static int g_ncat;
@@ -2359,10 +2395,13 @@ static int cat_fill(const char *query, int maxq, int64_t start, int64_t size) {
     for (int i = 0; i < n && g_ncat < CAT_MAX; i++) {
         cat_item_t *c = &g_cat[g_ncat++];
         snprintf(c->title, sizeof c->title, "%s", res[i].title);
+        snprintf(c->film, sizeof c->film, "%s", res[i].name[0] ? res[i].name : res[i].title);
         snprintf(c->magnet, sizeof c->magnet, "%s", res[i].magnet);
         snprintf(c->tracker, sizeof c->tracker, "%s", res[i].tracker);
         snprintf(c->codec, sizeof c->codec, "%s", res[i].codec);
         c->size = res[i].size;
+        c->seeds = res[i].seeds;
+        c->year = res[i].year;
         c->quality = res[i].quality;
     }
     int have = g_ncat;
@@ -2461,13 +2500,111 @@ static void portal_reply(int fd, const char *body) {
     send_all(fd, body, strlen(body));
 }
 
+/* история как готовый XML-блок (hist_item_xml сам берёт мьютекс) */
+static size_t hist_all_xml(char *body, size_t cap) {
+    int have = g_nhist;
+    size_t o = (size_t)snprintf(body, cap, "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
+    for (int i = 0; i < have && o < cap - 1024; i++) {
+        char item[1024];
+        hist_item_xml(item, sizeof item, i);
+        o += (size_t)snprintf(body + o, cap - o, "%s\n", item);
+    }
+    return o;
+}
+
 /* разделы: запросы-заготовки, реальная работа — поиск */
 static const struct { const char *key; const char *title; const char *query; } SECTIONS[] = {
-    { "trendy", "Новинки", "2025" },
-    { "movies", "Фильмы", "BDRip 1080p" },
+    { "trendy", "Новинки", "1080p" },
+    { "movies", "Фильмы", "1080p" },
     { "recent", "Смотрели", NULL },
-    { "series", "Сериалы", "сезон" },
+    { "series", "Сериалы", "1080p" },
 };
+
+/* один запрос на все разделы: индексатор отдаёт 340 записей по «1080p»,
+ * дальше делим их по названию — вместо трёх походов в сеть на каждое открытие */
+static int sec_match(int sec, const char *title) {
+    char low[320];
+    int j = 0;
+    for (const char *s = title; *s && j < (int)sizeof low - 1; s++)
+        low[j++] = (char)((*s >= 'A' && *s <= 'Z') ? *s + 32 : *s);
+    low[j] = 0;
+    switch (sec) {
+    case 0: return strstr(low, "2025") || strstr(low, "2026") ? 1 : 0;
+    case 1: return (strstr(low, "bdrip") || strstr(low, "bdremux") || strstr(low, "web-dl") ||
+                    strstr(low, "webrip") || strstr(low, "dvdrip")) ? 1 : 0;
+    case 3: return (strstr(low, "сезон") || strstr(low, "сериал") || strstr(low, "s01") ||
+                    strstr(low, "s02") || strstr(low, "s03")) ? 1 : 0;
+    }
+    return 1;
+}
+
+static int low_eq(const char *a, const char *b) {
+    for (;; a++, b++) {
+        unsigned char ca = (unsigned char)((*a >= 'A' && *a <= 'Z') ? *a + 32 : *a);
+        unsigned char cb = (unsigned char)((*b >= 'A' && *b <= 'Z') ? *b + 32 : *b);
+        if (ca != cb) return 0;
+        if (!ca) return 1;
+    }
+}
+
+static void lower_copy(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    for (const char *s = src; *s && j + 1 < cap; s++)
+        dst[j++] = (char)((*s >= 'A' && *s <= 'Z') ? *s + 32 : *s);
+    dst[j] = 0;
+}
+
+/* раздачи одного фильма — одна карточка, а сами раздачи станут списком источников */
+static void films_build(void) {
+    g_nfilms = 0;
+    for (int i = 0; i < g_ncat && g_nfilms < FILM_MAX; i++) {
+        char low[200];
+        lower_copy(g_cat[i].film, low, sizeof low);
+        int f = -1;
+        for (int k = 0; k < g_nfilms; k++)
+            if (!strcmp(g_films[k].low, low)) { f = k; break; }
+        if (f < 0) {
+            f = g_nfilms++;
+            memset(&g_films[f], 0, sizeof g_films[f]);
+            snprintf(g_films[f].low, sizeof g_films[f].low, "%s", low);
+            if (g_cat[i].year > 1900)
+                snprintf(g_films[f].title, sizeof g_films[f].title, "%s (%d)", g_cat[i].film, g_cat[i].year);
+            else
+                snprintf(g_films[f].title, sizeof g_films[f].title, "%s", g_cat[i].film);
+            g_films[f].first = i;
+        }
+        g_films[f].count++;
+        if (g_cat[i].quality > g_films[f].bestq) g_films[f].bestq = g_cat[i].quality;
+    }
+}
+
+static int cat_fill_sec(int sec, const char *query) {
+    static jres_t res[256];
+    static pthread_mutex_t rm = PTHREAD_MUTEX_INITIALIZER;
+    int total = 0;
+    pthread_mutex_lock(&rm);
+    int n = indexer_search(query, res, 256, &total, 1080, 1, 1, 0);
+    pthread_mutex_lock(&g_cat_m);
+    g_ncat = 0;
+    for (int i = 0; i < n && g_ncat < CAT_MAX; i++) {
+        if (!sec_match(sec, res[i].title)) continue;
+        cat_item_t *c = &g_cat[g_ncat++];
+        snprintf(c->title, sizeof c->title, "%s", res[i].title);
+        snprintf(c->film, sizeof c->film, "%s", res[i].name[0] ? res[i].name : res[i].title);
+        snprintf(c->magnet, sizeof c->magnet, "%s", res[i].magnet);
+        snprintf(c->tracker, sizeof c->tracker, "%s", res[i].tracker);
+        snprintf(c->codec, sizeof c->codec, "%s", res[i].codec);
+        c->size = res[i].size;
+        c->seeds = res[i].seeds;
+        c->year = res[i].year;
+        c->quality = res[i].quality;
+    }
+    films_build();
+    int have = g_ncat;
+    pthread_mutex_unlock(&g_cat_m);
+    pthread_mutex_unlock(&rm);
+    return have;
+}
 
 static void portal_request(int fd) {
     char req[8192];
@@ -2506,21 +2643,15 @@ static void portal_request(int fd) {
         char sec[32] = "";
         sscanf(path + 18, "%31[^/]", sec);
         const char *query = NULL;
-        int is_recent = 0;
+        int is_recent = 0, secidx = -1;
         for (size_t i = 0; i < sizeof SECTIONS / sizeof SECTIONS[0]; i++)
             if (!strcmp(sec, SECTIONS[i].key)) {
                 query = SECTIONS[i].query;
                 is_recent = (query == NULL);
+                secidx = (int)i;
             }
         if (is_recent) {
-            int have = g_nhist;      /* hist_item_xml берёт мьютекс сам */
-            size_t o = (size_t)snprintf(body, sizeof body,
-                                        "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
-            for (int i = 0; i < have && o < sizeof body - 1024; i++) {
-                char item[1024];
-                hist_item_xml(item, sizeof item, i);
-                o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
-            }
+            size_t o = hist_all_xml(body, sizeof body);
             snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
             portal_reply(fd, body);
             pthread_mutex_unlock(&bm);
@@ -2528,12 +2659,31 @@ static void portal_request(int fd) {
             return;
         }
         int have = 0;
-        if (query) have = cat_fill(query, 1080, 0, 40);
-        size_t o = (size_t)snprintf(body, sizeof body, "<MediaContainer size=\"%d\" totalSize=\"%d\">\n", have, have);
-        for (int i = 0; i < have && o < sizeof body - 1024; i++) {
-            char item[1024];
-            cat_item_xml(item, sizeof item, i);
-            o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
+        if (query) have = cat_fill_sec(secidx, query);
+        if (have == 0 && g_nhist > 0) {
+            size_t ho = hist_all_xml(body, sizeof body);
+            snprintf(body + ho, sizeof body - ho, "</MediaContainer>\n");
+            portal_reply(fd, body);
+            pthread_mutex_unlock(&bm);
+            close(fd);
+            return;
+        }
+        /* карточка — фильм; раздачи одного фильма клиент увидит после нажатия */
+        size_t o = (size_t)snprintf(body, sizeof body, "<MediaContainer size=\"%d\" totalSize=\"%d\">\n",
+                                    g_nfilms, g_nfilms);
+        for (int i = 0; i < g_nfilms && o < sizeof body - 1024; i++) {
+            char esc[600];
+            xml_esc(g_films[i].title, esc, sizeof esc);
+            char sum[96];
+            int c = g_films[i].count, m10 = c % 10, m100 = c % 100;
+            const char *word = "источников";
+            if (m10 == 1 && m100 != 11) word = "источник";
+            else if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) word = "источника";
+            if (c > 1) snprintf(sum, sizeof sum, "%d %s · до %dp", c, word, g_films[i].bestq);
+            else snprintf(sum, sizeof sum, "1080p · один источник");
+            o += (size_t)snprintf(body + o, sizeof body - o,
+                                  "<Video ratingKey=\"f%d\" key=\"/library/metadata/f%d\" type=\"show\" "
+                                  "title=\"%s\" summary=\"%s\"/>\n", i, i, esc, sum);
         }
         snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
     } else if (!strcmp(path, "/hubs/search") || !strcmp(path, "/search")) {
@@ -2548,12 +2698,61 @@ static void portal_request(int fd) {
             o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
         }
         snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
+    } else if (!strncmp(path, "/library/metadata/f", 19) && strstr(path, "/children")) {
+        /* источники выбранного фильма: каждая раздача — отдельная строка */
+        int fi = atoi(path + 19);
+        size_t o;
+        pthread_mutex_lock(&g_cat_m);
+        if (fi < 0 || fi >= g_nfilms) {
+            o = (size_t)snprintf(body, sizeof body, "<MediaContainer size=\"0\"/>\n");
+        } else {
+            o = (size_t)snprintf(body, sizeof body, "<MediaContainer size=\"%d\">\n", g_films[fi].count);
+            for (int i = 0; i < g_ncat && o + 1600 < sizeof body; i++) {
+                if (!low_eq(g_cat[i].film, g_films[fi].low)) continue;
+                char esc[600];
+                xml_esc(g_cat[i].title, esc, sizeof esc);
+                char tt[96], sum[200];
+                snprintf(tt, sizeof tt, "%dp · %s · %s", g_cat[i].quality,
+                         g_cat[i].codec[0] ? g_cat[i].codec : "?", g_cat[i].tracker);
+                if (g_cat[i].seeds > 0)
+                    snprintf(sum, sizeof sum, "%.1f ГБ · сидов %lld · %s", g_cat[i].size / 1073741824.0,
+                             g_cat[i].seeds, esc);
+                else
+                    snprintf(sum, sizeof sum, "%.1f ГБ · %s", g_cat[i].size / 1073741824.0, esc);
+                o += (size_t)snprintf(body + o, sizeof body - o,
+                                      "<Video ratingKey=\"s%d\" key=\"/library/metadata/s%d\" type=\"episode\" "
+                                      "title=\"%s\" summary=\"%s\"/>\n", i, i, tt, sum);
+            }
+        }
+        pthread_mutex_unlock(&g_cat_m);
+        if (body) snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
     } else if (!strncmp(path, "/library/metadata/", 18)) {
         int idx = atoi(path + 19);
         int is_hist = path[18] == 'h';
-        char title[600] = "", mag[900] = "";
-        int ok = 0;
-        long long pos = 0, dur = 0;
+        if (path[18] == 'f') {
+            /* карточка фильма: клиент сразу попросит /children со списком источников */
+            int ok = 0;
+            char esc[600] = "";
+            int cnt = 0, bq = 0;
+            pthread_mutex_lock(&g_cat_m);
+            if (idx >= 0 && idx < g_nfilms) {
+                ok = 1;
+                xml_esc(g_films[idx].title, esc, sizeof esc);
+                cnt = g_films[idx].count;
+                bq = g_films[idx].bestq;
+            }
+            pthread_mutex_unlock(&g_cat_m);
+            if (!ok) snprintf(body, sizeof body, "<MediaContainer size=\"0\"/>\n");
+            else snprintf(body, sizeof body,
+                          "<MediaContainer size=\"1\">\n"
+                          "<Video ratingKey=\"f%d\" key=\"/library/metadata/f%d\" type=\"show\" title=\"%s\" "
+                          "summary=\"%d источников · до %dp\"/>\n</MediaContainer>\n", idx, idx, esc, cnt, bq);
+            if (!body) {}
+            goto meta_done;
+        }
+        char title[600] = "", mag[900] = "", cc[8] = "?";
+        int ok = 0, cq = 0;
+        long long pos = 0, dur = 0, cs = 0;
         if (is_hist) {
             pthread_mutex_lock(&g_hist_m);
             if (idx >= 0 && idx < g_nhist) {
@@ -2562,6 +2761,9 @@ static void portal_request(int fd) {
                 snprintf(mag, sizeof mag, "%s", g_hist[idx].magnet);
                 pos = g_hist[idx].pos_ms;
                 dur = g_hist[idx].dur_ms;
+                cq = g_hist[idx].quality;
+                cs = g_hist[idx].size;
+                snprintf(cc, sizeof cc, "%s", g_hist[idx].codec);
             }
             pthread_mutex_unlock(&g_hist_m);
         } else {
@@ -2570,6 +2772,9 @@ static void portal_request(int fd) {
                 ok = 1;
                 xml_esc(g_cat[idx].title, title, sizeof title);
                 snprintf(mag, sizeof mag, "%s", g_cat[idx].magnet);
+                cq = g_cat[idx].quality;
+                cs = g_cat[idx].size;
+                snprintf(cc, sizeof cc, "%s", g_cat[idx].codec);
             }
             pthread_mutex_unlock(&g_cat_m);
         }
@@ -2580,14 +2785,14 @@ static void portal_request(int fd) {
             char stream[128];
             snprintf(stream, sizeof stream, "http://127.0.0.1:%d/stream", g_stream_port);
             char rk[16];
-            snprintf(rk, sizeof rk, "%c%d", is_hist ? 'h' : 'x', idx);
+            snprintf(rk, sizeof rk, "%c%d", is_hist ? 'h' : (path[18] == 's' ? 's' : 'x'), idx);
             snprintf(body, sizeof body,
                      "<MediaContainer size=\"1\">\n"
                      "<Video ratingKey=\"%s\" key=\"/library/metadata/%s\" type=\"movie\" title=\"%s\""
-                     " duration=\"%lld\" viewOffset=\"%lld\">\n"
+                     " duration=\"%lld\" viewOffset=\"%lld\" summary=\"%dp · %.1f ГБ · %s\">\n"
                      "<Media id=\"1\" duration=\"%lld\"><Part id=\"1\" key=\"%s\" file=\"%s\"/></Media>\n"
                      "</Video>\n</MediaContainer>\n",
-                     rk, rk, title, dur, pos, dur, stream, title);
+                     rk, rk, title, dur, pos, cq, cs / 1073741824.0, cc, dur, stream, title);
         }
     } else if (!strcmp(path, "/library/recentlyAdded") || !strcmp(path, "/hubs/continueWatching/items")) {
         int have = g_nhist;
@@ -2598,6 +2803,8 @@ static void portal_request(int fd) {
             o += (size_t)snprintf(body + o, sizeof body - o, "%s\n", item);
         }
         snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
+    meta_done:
+        ;
     } else if (!strcmp(path, "/:/timeline") || !strcmp(path, "/:/scrobble")) {
         char key[96] = "", tbuf[32] = "", dbuf[32] = "";
         qs_get(q, "key", key, sizeof key);
@@ -2714,7 +2921,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--search") && i + 1 < argc) search = argv[++i];
         else if (!strcmp(argv[i], "--pick") && i + 1 < argc) pick = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--quality") && i + 1 < argc) maxq = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--portal")) g_portal = 1;
+        else if (!strcmp(argv[i], "--portal")) { g_portal = 1; g_net_timeout = 3000; }
         else if (!strcmp(argv[i], "--worker")) g_is_worker = 1;
         else if (!strcmp(argv[i], "--portal-peer") && i + 1 < argc) {
             snprintf(g_portal_peer, sizeof g_portal_peer, "%s", argv[++i]);
