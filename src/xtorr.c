@@ -513,6 +513,7 @@ typedef struct {
     unsigned char *mem;
     long long memsize;          /* размер кольца, кратен plen */
     int *ring_piece;
+    int *slot_of;              /* кусок -> слот в кэше, -1 если нет */
     int ring;                   /* сколько кусков влезает в кольцо */
     long long tlen, flen, foff, plen;
     int npieces;
@@ -559,12 +560,26 @@ static long long piece_file_overlap(store_t *s, int p, long long *foff_out) {
 static int store_write_piece(store_t *s, int p, const unsigned char *data) {
     int len = piece_len_at(s, p);
     if (s->ram) {
-        /* кольцо: слот = p % ring; старый кусок с этим слотом приезжает ровно на ring вперёд */
-        int slot = p % s->ring;
+        /* Кэш кусков, а не скользящее окно: любой кусок может лежать в любом
+           слоте, вытесняется самый далёкий от текущего чтения. Так сик в хвост
+           файла не выбрасывает уже скачанное начало. */
+        int slot = s->slot_of[p];
+        if (slot < 0) {
+            for (int i = 0; i < s->ring; i++) if (s->ring_piece[i] < 0) { slot = i; break; }
+            if (slot < 0) {
+                long long cur = s->req_pos / s->plen, best = -1;
+                for (int i = 0; i < s->ring; i++) {
+                    long long d = (long long)s->ring_piece[i] - cur;
+                    if (d < 0) d = -d;
+                    if (d > best) { best = d; slot = i; }
+                }
+                int old = s->ring_piece[slot];
+                if (old >= 0) { bit_clr(s->have, old); s->slot_of[old] = -1; }
+            }
+            s->ring_piece[slot] = p;
+            s->slot_of[p] = slot;
+        }
         memcpy(s->mem + (long long)slot * s->plen, data, (size_t)len);
-        int old = s->ring_piece[slot];
-        if (old >= 0) bit_clr(s->have, old);
-        s->ring_piece[slot] = p;
         return 0;
     }
     long long foff;
@@ -617,11 +632,15 @@ static int store_read(long long off, unsigned char *dst, long long n) {
         if (avail <= 0) return -1;
         if (avail > n) avail = n;
         if (p < 0 || p >= S.npieces || !bit_has(S.have, p)) return -1;
-        long long win0 = S.req_pos / S.plen;
-        if (S.ram && (p < win0 || p >= win0 + S.ring)) {
-            int si = spare_find(p);
-            if (si < 0) return -1;
-            memcpy(dst, g_spare_mem + (long long)si * g_spare_plen + in_piece, (size_t)avail);
+        if (S.ram) {
+            int slot = S.slot_of[p];
+            if (slot < 0) {
+                int si = spare_find(p);
+                if (si < 0) return -1;
+                memcpy(dst, g_spare_mem + (long long)si * g_spare_plen + in_piece, (size_t)avail);
+            } else {
+                memcpy(dst, S.mem + (long long)slot * S.plen + in_piece, (size_t)avail);
+            }
         } else {
             memcpy(dst, S.mem + (long long)(p % S.ring) * S.plen + in_piece, (size_t)avail);
         }
@@ -645,18 +664,7 @@ static void store_drop_piece(store_t *s, int p) {
 static void store_set_pos(store_t *s, long long pos) {
     pos -= pos % s->plen;
     if (pos == s->req_pos) return;
-    if (pos > s->req_pos + (long long)s->plen * 8) {
-        g_jump_pos = pos;          /* разовое чтение далеко впереди: окно на месте */
-        return;
-    }
-    g_jump_pos = -1;
-    s->req_pos = pos;
-    int p0 = (int)(pos / s->plen);
-    int p1 = p0 + (s->ram ? s->ring : (int)(s->win / s->plen));
-    for (int p = 0; p < s->npieces; p++) {
-        if (!bit_has(s->have, p)) continue;
-        if (p < p0 || p >= p1) store_drop_piece(s, p);
-    }
+    s->req_pos = pos;              /* только позиция чтения: кэш не трогаем */
 }
 
 /* первый нужный кусок в окне, который есть у этого пира (peerbits может быть NULL) */
@@ -3714,13 +3722,21 @@ static int portal_run(int port) {
     hist_load();
     pthread_t ih;
     if (pthread_create(&ih, NULL, indexer_health_daemon, NULL) == 0) pthread_detach(ih);
+    /* На очках lo поднят без адреса (qdisc noop): без 127.0.0.1 не работает
+       ни портал, ни воркер (он биндится на loopback), ни плеер, который ходит
+       на http://127.0.0.1:8121/stream. Поднимаем адрес сами. */
+    if (system("busybox ip addr add 127.0.0.1/8 dev lo 2>/dev/null; "
+               "busybox ip link set lo up 2>/dev/null") != 0)
+        logf_("lo: не смог поднять 127.0.0.1, работаю как есть");
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     if (ls < 0) return 1;
     fcntl(ls, F_SETFD, FD_CLOEXEC);
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    /* на очках у lo нет адреса: bind на 127.0.0.1 падает с EADDRNOTAVAIL,
+       поэтому слушаем все интерфейсы (и 169.254.1.1, и телефон, и USB к Mac) */
     struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
-                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+                              .sin_addr.s_addr = htonl(INADDR_ANY) };
     if (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(ls, 8) < 0) {
         logf_("портал: порт %d: %s", port, strerror(errno));
         close(ls);
@@ -3945,6 +3961,9 @@ int main(int argc, char **argv) {
         S.memsize = (long long)S.ring * T.plen;
         S.mem = malloc((size_t)S.memsize);
         S.ring_piece = malloc((size_t)S.ring * sizeof *S.ring_piece);
+        S.slot_of = malloc((size_t)S.npieces * sizeof *S.slot_of);
+        if (!S.slot_of) { logf_("нет памяти под таблицу кусков"); return 1; }
+        for (int i = 0; i < S.npieces; i++) S.slot_of[i] = -1;
         g_spare_plen = (long long)S.plen;
         g_spare_mem = calloc(SPARE_N, (size_t)S.plen);
         spare_drop_all();
