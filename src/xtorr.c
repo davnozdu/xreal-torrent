@@ -2711,7 +2711,7 @@ static void portal_request(int fd) {
             if (c > 1) snprintf(sum, sizeof sum, "%d %s · до %dp", c, word, g_films[i].bestq);
             else snprintf(sum, sizeof sum, "1080p · один источник");
             o += (size_t)snprintf(body + o, sizeof body - o,
-                                  "<Video ratingKey=\"f%d\" key=\"/library/metadata/f%d\" type=\"show\" "
+                                  "<Video ratingKey=\"f%d\" key=\"/library/metadata/f%d/children\" type=\"show\" "
                                   "title=\"%s\" summary=\"%s\"/>\n", i, i, esc, sum);
         }
         snprintf(body + o, sizeof body - o, "</MediaContainer>\n");
@@ -2749,7 +2749,7 @@ static void portal_request(int fd) {
                 else
                     snprintf(sum, sizeof sum, "%.1f ГБ · %s", g_cat[i].size / 1073741824.0, esc);
                 o += (size_t)snprintf(body + o, sizeof body - o,
-                                      "<Video ratingKey=\"s%d\" key=\"/library/metadata/s%d\" type=\"episode\" "
+                                      "<Video ratingKey=\"x%d\" key=\"/library/metadata/x%d\" type=\"movie\" "
                                       "title=\"%s\" summary=\"%s\"/>\n", i, i, tt, sum);
             }
         }
