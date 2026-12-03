@@ -622,6 +622,8 @@ static void spare_drop_all(void) {
     g_jump_pos = -1;
 }
 
+static int slot_partial_read(int p, long long in_piece, unsigned char *dst, long long len);
+
 /* прочитать кусок файла из кольца (только режим потока) */
 static int store_read(long long off, unsigned char *dst, long long n) {
     long long tor = S.foff + off;
@@ -631,7 +633,12 @@ static int store_read(long long off, unsigned char *dst, long long n) {
         long long avail = piece_len_at(&S, p) - in_piece;
         if (avail <= 0) return -1;
         if (avail > n) avail = n;
-        if (p < 0 || p >= S.npieces || !bit_has(S.have, p)) return -1;
+        if (p < 0 || p >= S.npieces) return -1;
+        if (!bit_has(S.have, p)) {
+            if (slot_partial_read(p, in_piece, dst, avail) != 0) return -1;
+            dst += avail; tor += avail; n -= avail;
+            continue;
+        }
         if (S.ram) {
             int slot = S.slot_of[p];
             if (slot < 0) {
@@ -669,19 +676,9 @@ static void store_set_pos(store_t *s, long long pos) {
 
 /* первый нужный кусок в окне, который есть у этого пира (peerbits может быть NULL) */
 static int store_pick_piece(store_t *s, const unsigned char *peerbits) {
-    /* У MKV/MP4 индекс (Cues/moov) лежит в хвосте файла, и ffmpeg первым делом
-       читает конец — без него плеер не начинает воспроизведение. Поэтому два
-       последних куска тянем сразу, не дожидаясь последовательного дохода. */
-    if (g_jump_pos >= 0) {
-        long long jp = g_jump_pos / s->plen;
-        if (jp >= 0 && jp < s->npieces && !bit_has(s->have, (int)jp) && !bit_has(s->busy, (int)jp) &&
-            (!peerbits || bit_has(peerbits, (int)jp)))
-            return (int)jp;
-    }
-    for (long long t = s->npieces - 1; t >= 0 && t >= s->npieces - 2; t--) {
-        if (bit_has(s->have, (int)t) || bit_has(s->busy, (int)t)) continue;
-        if (!peerbits || bit_has(peerbits, (int)t)) return (int)t;
-    }
+    /* Порядок берём только от реальных чтений плеера: он первым делом читает
+       начало файла, а в конец идёт за индексом. Любая «умная» предвыборка
+       (хвост вперёд) отбирает канал у начала и даёт чёрный экран. */
     long long p0 = s->req_pos / s->plen;
     long long p1 = p0 + (s->ram ? s->ring : s->win / s->plen + 2);
     if (p1 > s->npieces) p1 = s->npieces;
@@ -699,6 +696,13 @@ static int store_pick_piece(store_t *s, const unsigned char *peerbits) {
         if (!peerbits) return (int)p;
         if (bit_has(peerbits, (int)p)) return (int)p;
         if (first_free < 0) first_free = (int)p;
+    }
+    /* Свободный канал отдаём хвосту: ffmpeg нужен индекс (moov/Cues) в конце
+       файла, но только когда впереди уже всё скачано или запрошено — начало
+       файла всегда приоритетнее. */
+    for (long long tp = s->npieces - 1; tp >= 0 && tp >= s->npieces - 2; tp--) {
+        if (bit_has(s->have, (int)tp) || bit_has(s->busy, (int)tp)) continue;
+        if (!peerbits || bit_has(peerbits, (int)tp)) return (int)tp;
     }
     return -1;
 }
@@ -2455,6 +2459,22 @@ static void *probe_thread(void *arg) {
 
 /* --------------------------------------------------------------- HTTP сервер */
 
+/* Кусок ещё качается, но нужные блоки уже пришли: отдаём их сразу, не дожидаясь
+   SHA1 всего куска. Плеер (ffmpeg) читает по 32 КБ, и на медленных раздачах
+   ожидание целого 4-МБ куска — это ровно те таймауты, из-за которых чёрный экран. */
+static int slot_partial_read(int p, long long in_piece, unsigned char *dst, long long len) {
+    for (int i = 0; i < PIECESLOTS; i++) {
+        slot_t *sl = &g_slots[i];
+        if (sl->idx != p || !sl->data || !sl->got) continue;
+        long long b0 = in_piece / BLK, b1 = (in_piece + len - 1) / BLK;
+        if (b1 >= sl->nblk) return -1;
+        for (long long b = b0; b <= b1; b++) if (!bit_has(sl->got, (int)b)) return -1;
+        memcpy(dst, sl->data + in_piece, (size_t)len);
+        return 0;
+    }
+    return -1;
+}
+
 static int store_wait_read(long long off, unsigned char *buf, long long len, int timeout_ms) {
     long long deadline = now_ms() + timeout_ms;
     while (!g_stop && now_ms() < deadline) {
@@ -2488,7 +2508,10 @@ static void *http_conn(void *arg) {
     }
     req[n] = 0;
     /* плеер подключается сразу, а проба кодека может идти ещё несколько секунд */
-    for (int w = 0; w < 300 && !g_probe_done && !g_stop; w++) usleep(200000);
+    /* Не ждём пробу кодека: она читает те же куски и на медленной раздаче
+       съедает все 18 секунд до первого байта. Если проба успеет отказать —
+       порвём отдачу ниже; если нет, плеер сам разберётся. */
+    for (int w = 0; w < 15 && !g_probe_done && !g_stop; w++) usleep(100000);
     if (g_probe_refused) {
         const char *msg = "кодек не H.264 — очки это не декодируют\r\n";
         char h2[256];
