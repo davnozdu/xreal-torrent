@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <signal.h>
+#include <dirent.h>
 #include <sys/wait.h>
 #include <utime.h>
 #include <pthread.h>
@@ -3137,9 +3138,36 @@ static int portal_disconnected(int fd) {
     return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
 }
 
+
+/* Воркер, оставшийся от прошлого запуска портала, продолжает держать порт
+   потока. Новый не может забиндиться, worker_start сразу отдаёт 503, и плеер
+   видит «нет совместимого потока» — при живом, казалось бы, портале. */
+static void kill_stale_workers(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    struct dirent *e;
+    int self = (int)getpid();
+    while ((e = readdir(d))) {
+        int pid = atoi(e->d_name);
+        if (pid <= 0 || pid == self) continue;
+        char path[64], buf[1024];
+        snprintf(path, sizeof path, "/proc/%d/cmdline", pid);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        int n = (int)read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        if (strstr(buf, "xtorr") && strstr(buf, "--magnet")) kill(pid, SIGKILL);
+    }
+    closedir(d);
+}
+
 static int worker_start(const char *magnet, int client, int expect_h264) {
     if (portal_disconnected(client)) return -1;
     worker_stop();
+    kill_stale_workers();
+    usleep(150000);
     char port[16];
     snprintf(port, sizeof port, "%d", g_stream_port);
     int log = open("/usrdata/xtorr/portal-worker.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
