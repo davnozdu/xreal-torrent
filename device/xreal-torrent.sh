@@ -29,7 +29,7 @@ trap 'exit 1' HUP INT TERM
 # Портал мог остаться с прошлого запуска: тогда второй экземпляр просто не
 # забиндится, скрипт сдастся через секунды и меню решит, что сервис сломан.
 if ! listening; then
-    "$xtorr" --portal --port 8120 >> /usrdata/xtorr/portal.log 2>&1 &
+    "$xtorr" --portal --port 8120 >> /tmp/xtorr-portal.log 2>&1 &   # RAM: no log writes to the flash
     server=$!
 fi
 
