@@ -146,3 +146,5 @@ CI: `.github/workflows/build.yml` — артефакт `xtorr-arm64`, релиз
 - **PayPal**: https://paypal.me/davnozdu — просто донат, без плюшек и обязательств
 
 Спонсорство по желанию: код и релизы остаются открытыми для всех.
+
+Нашли баг или хотите фичу — открывайте issue: https://github.com/davnozdu/xreal-torrent/issues
