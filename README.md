@@ -1,5 +1,7 @@
 # xreal-torrent — xtorr
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Свой BitTorrent-клиент для очков XREAL One Pro: ищет раздачи, берёт magnet без
 трейкеров, качает фильм в кольцо ОЗУ и отдаёт его плееру очков по HTTP с `Range`.
 Один статический бинарник **470 КБ**, RSS в работе ~11 МБ.
@@ -135,3 +137,13 @@ CI: `.github/workflows/build.yml` — артефакт `xtorr-arm64`, релиз
 
 - `xreal-one-pro-player` — аппаратный плеер очков.
 - `xreal-plex` — нативный интерфейс Torrents, Plex, YouTube и Torsher.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
