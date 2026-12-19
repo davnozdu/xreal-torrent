@@ -4085,10 +4085,8 @@ int main(int argc, char **argv) {
             g_cand[best].tried = now_ms();
             g_peer_slot_busy[slot] = 1;
             g_npeers++;
-            pthread_t pth;
-            if (thread_small(peer_thread, sp) == 0) {
-                pthread_detach(pth);
-            } else {
+            /* thread_small() already detaches the thread it starts. */
+            if (thread_small(peer_thread, sp) != 0) {
                 free(sp);
                 g_peer_slot_busy[slot] = 0;
                 g_npeers--;
