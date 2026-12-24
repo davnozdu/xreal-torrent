@@ -36,6 +36,11 @@ br_ssl_engine_set_default_aes_cbc(br_ssl_engine_context *cc)
 	br_ssl_engine_set_cbc(cc,
 		&br_sslrec_in_cbc_vtable,
 		&br_sslrec_out_cbc_vtable);
+	if (br_aes_armv8_cbcenc_get_vtable() != NULL) {
+		br_ssl_engine_set_aes_cbc(cc, br_aes_armv8_cbcenc_get_vtable(),
+			br_aes_armv8_cbcdec_get_vtable());
+		return;
+	}
 #if BR_AES_X86NI
 	ienc = br_aes_x86ni_cbcenc_get_vtable();
 	idec = br_aes_x86ni_cbcdec_get_vtable();

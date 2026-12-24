@@ -2529,4 +2529,13 @@ br_cpuid(uint32_t mask_eax, uint32_t mask_ebx,
 
 /* ==================================================================== */
 
+/*
+ * ARMv8 crypto instructions (aes_armv8.c). Each returns NULL / 0 if the CPU
+ * or the target does not have them.
+ */
+const br_block_ctr_class *br_aes_armv8_ctr_get_vtable(void);
+const br_block_cbcenc_class *br_aes_armv8_cbcenc_get_vtable(void);
+const br_block_cbcdec_class *br_aes_armv8_cbcdec_get_vtable(void);
+br_ghash br_ghash_armv8_get(void);
+
 #endif

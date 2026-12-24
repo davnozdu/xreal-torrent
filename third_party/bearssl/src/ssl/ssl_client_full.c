@@ -135,6 +135,18 @@ br_ssl_client_init_full(br_ssl_client_context *cc,
 	 */
 	br_ssl_engine_set_suites(&cc->eng, suites,
 		(sizeof suites) / (sizeof suites[0]));
+	if (br_aes_armv8_ctr_get_vtable() != NULL) {
+		/* AES-128/GCM in hardware is faster than ChaCha20: offer it first. */
+		uint16_t hw[(sizeof suites) / (sizeof suites[0])];
+
+		memcpy(hw, suites, sizeof suites);
+		hw[0] = suites[2];
+		hw[1] = suites[3];
+		hw[2] = suites[0];
+		hw[3] = suites[1];
+		br_ssl_engine_set_suites(&cc->eng, hw,
+			(sizeof suites) / (sizeof suites[0]));
+	}
 	br_ssl_client_set_default_rsapub(cc);
 	br_ssl_engine_set_default_rsavrfy(&cc->eng);
 	br_ssl_engine_set_default_ecdsa(&cc->eng);

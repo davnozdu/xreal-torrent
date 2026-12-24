@@ -36,6 +36,11 @@ br_ssl_engine_set_default_aes_gcm(br_ssl_engine_context *cc)
 	br_ssl_engine_set_gcm(cc,
 		&br_sslrec_in_gcm_vtable,
 		&br_sslrec_out_gcm_vtable);
+	if (br_aes_armv8_ctr_get_vtable() != NULL) {
+		br_ssl_engine_set_aes_ctr(cc, br_aes_armv8_ctr_get_vtable());
+		br_ssl_engine_set_ghash(cc, br_ghash_armv8_get());
+		return;
+	}
 #if BR_AES_X86NI
 	ictr = br_aes_x86ni_ctr_get_vtable();
 	if (ictr != NULL) {
