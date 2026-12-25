@@ -51,6 +51,8 @@ jobs:
         with:
           fail_on_unmatched_files: true
           body: |
+            **Новое:** защищённые соединения (TLS) шифруются командами AES процессора, это быстрее и меньше греет.
+
             XREAL Torrents — свой BitTorrent-клиент для очков (C, BearSSL): magnet, поиск по индексатору, просмотр во время загрузки; экран — клиент xreal_plex (`--xtorr`).
             Ставится установщиком [xreal-installer](https://github.com/davnozdu/xreal-installer) (пакет `torrent`).
           files: |
