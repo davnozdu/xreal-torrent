@@ -2434,7 +2434,7 @@ static int probe_codec(long long n, int timeout_ms) {
 static _Atomic int g_probe_done;
 static long long g_idle_exit = 600000;   /* 10 мин без запросов — выходим */
 static _Atomic int g_probe_refused;
-static volatile int g_http_started = 0;
+
 static int g_port = 8090;
 
 static void *probe_thread(void *arg) {
@@ -2497,17 +2497,37 @@ static int store_wait_read(long long off, unsigned char *buf, long long len, int
 
 static _Atomic long long g_last_req;
 
+/* Read only complete headers. One deadline covers all fragments. */
+static int read_http_header(int fd, char *buf, size_t cap, int timeout_ms) {
+    long long deadline = now_ms() + timeout_ms;
+    size_t n = 0;
+    while (n + 1 < cap && !g_stop) {
+        long long left = deadline - now_ms();
+        if (left <= 0) break;
+        struct pollfd p = { fd, POLLIN, 0 };
+        int ready = poll(&p, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
+        ssize_t r = recv(fd, buf + n, cap - n - 1, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        size_t start = n > 3 ? n - 3 : 0;
+        n += (size_t)r;
+        buf[n] = 0;
+        char *end = strstr(buf + start, "\r\n\r\n");
+        if (end) { end[4] = 0; return 0; }
+    }
+    return -1;
+}
+
 static void *http_conn(void *arg) {
     int fd = (int)(intptr_t)arg;
     g_last_req = now_ms();
     char req[4096];
-    int n = 0;
-    while (n < (int)sizeof req - 1) {
-        if (readn_to(fd, req + n, 1, 5000) != 1) break;
-        if (req[n] == '\n' && n >= 3 && req[n - 1] == '\r' && req[n - 2] == '\n' && req[n - 3] == '\r') break;
-        n++;
+    if (read_http_header(fd, req, sizeof req, 5000) != 0) {
+        close(fd);
+        return NULL;
     }
-    req[n] = 0;
     /* плеер подключается сразу, а проба кодека может идти ещё несколько секунд */
     /* Не ждём пробу кодека: она читает те же куски и на медленной раздаче
        съедает все 18 секунд до первого байта. Если проба успеет отказать —
@@ -2603,9 +2623,9 @@ static int thread_small(void *(*fn)(void *), void *arg) {
     return rc;
 }
 
-static void *http_server(void *arg) {
-    int port = (int)(intptr_t)arg;
+static int http_listen(int port) {
     int ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (ls < 0) return -1;
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in sa;
@@ -2613,11 +2633,17 @@ static void *http_server(void *arg) {
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     sa.sin_addr.s_addr = htonl(g_bind_addr);
-    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0) {
-        logf_("http: bind %d: %s", port, strerror(errno));
-        return NULL;
+    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(ls, 8) < 0) {
+        logf_("http: bind/listen %d: %s", port, strerror(errno));
+        close(ls);
+        return -1;
     }
-    listen(ls, 8);
+    return ls;
+}
+
+static void *http_server(void *arg) {
+    int ls = (int)(intptr_t)arg;
+    int port = g_port;
     logf_("http: порт %d, поток http://169.254.1.1:%d/stream (и 127.0.0.1, если он есть)", port, port);
     if (!g_last_req) g_last_req = now_ms();
     while (!g_stop) {
@@ -3760,14 +3786,7 @@ static int portal_dispatch(char *body, const char *path, const char *query, int 
 
 static void portal_request(int fd) {
     char req[8192], method[8], path[1024];
-    int n = 0;
-    long long deadline = now_ms() + 2000;
-    while (n < (int)sizeof req - 1 && !g_stop && now_ms() < deadline) {
-        if (readn_to(fd, req + n, 1, 200) != 1) break;
-        n++;
-        if (n >= 4 && !memcmp(req + n - 4, "\r\n\r\n", 4)) break;
-    }
-    req[n] = 0;
+    if (read_http_header(fd, req, sizeof req, 2000) != 0) return;
     if (sscanf(req, "%7s %1023s", method, path) != 2 || strcmp(method, "GET")) return;
     char *query = strchr(path, '?');
     if (query) *query++ = 0;
@@ -4036,8 +4055,8 @@ int main(int argc, char **argv) {
     }
 
     pthread_t th;
-    pthread_create(&th, NULL, tracker_thread, NULL);
-    pthread_detach(th);
+    if (pthread_create(&th, NULL, tracker_thread, NULL) == 0) pthread_detach(th);
+    else { logf_("tracker: thread creation failed"); return 1; }
 
     /* кодек проверяем в отдельном потоке: пиры качают только после того,
      * как основной цикл их поднимет, — иначе проба сидит на пустом буфере */
@@ -4052,8 +4071,14 @@ int main(int argc, char **argv) {
         /* порт занимаем сразу: плеер подключается, пока идёт проба, и ждёт в
          * обработчике, а не получает отказ в соединении */
         pthread_t hs;
-        if (pthread_create(&hs, NULL, http_server, (void *)(intptr_t)g_port) == 0) pthread_detach(hs);
-        g_http_started = 1;
+        int ls = http_listen(g_port);
+        if (ls < 0) return 1;
+        if (pthread_create(&hs, NULL, http_server, (void *)(intptr_t)ls) != 0) {
+            close(ls);
+            logf_("http: thread creation failed");
+            return 1;
+        }
+        pthread_detach(hs);
     }
 
     long long last_report = now_ms(), last_bytes = 0;
